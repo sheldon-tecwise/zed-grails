@@ -3,8 +3,12 @@ name = "Grails"
 version = "0.1.0"
 schema_version = 1
 authors = ["Sheldon du Trevou <sheldon@tecwise.dev>"]
-description = "Apache Grails support for Zed — GSP syntax highlighting and Grails Language Server (Groovy & GSP)."
+description = "Apache Grails support for Zed — Groovy & GSP syntax highlighting and Grails Language Server."
 repository = "https://github.com/sheldon-tecwise/zed-grails"
+
+[grammars.groovy]
+repository = "https://github.com/murtaza64/tree-sitter-groovy"
+rev = "86911590a8e46d71301c66468e5620d9faa5b6af"
 
 [grammars.jsp]
 repository = "https://github.com/tartarughina/tree-sitter-jsp"

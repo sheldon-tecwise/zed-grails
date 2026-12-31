@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use zed_extension_api::{
     self as zed, CodeLabel, CodeLabelSpan, DownloadedFileType, Extension, GithubReleaseOptions,
@@ -8,7 +9,7 @@ use zed_extension_api::{
     download_file, latest_github_release,
     lsp::{Completion, CompletionKind, Symbol, SymbolKind},
     register_extension,
-    serde_json::{Map, Value, json},
+    serde_json::{self, Map, Value, json},
     set_language_server_installation_status,
     settings::LspSettings,
 };
@@ -17,6 +18,8 @@ const SERVER_ID: &str = "grails-language-server";
 const GITHUB_REPO: &str = "vdassios/grails-language-server";
 const JAR_ASSET_NAME: &str = "grails-language-server-all.jar";
 const VERSION_DIR_PREFIX: &str = "grails-language-server-";
+const UPDATE_CHECK_MARKER: &str = ".update_checked";
+const UPDATE_CHECK_TTL_SECONDS: u64 = 24 * 60 * 60;
 
 struct GrailsExtension {
     cached_jar_rel_path: Option<String>,
@@ -33,6 +36,14 @@ impl GrailsExtension {
             return Ok(rel_path.clone());
         }
 
+        let work_dir = Path::new(".");
+        if let Some(now) = current_unix_seconds()
+            && let Some(fresh_rel_path) = fresh_cached_jar(work_dir, now)
+        {
+            self.cached_jar_rel_path = Some(fresh_rel_path.clone());
+            return Ok(fresh_rel_path);
+        }
+
         set_language_server_installation_status(
             language_server_id,
             &LanguageServerInstallationStatus::CheckingForUpdate,
@@ -42,23 +53,14 @@ impl GrailsExtension {
             GITHUB_REPO,
             GithubReleaseOptions {
                 require_assets: true,
-                pre_release: false,
+                pre_release: true,
             },
-        )
-        .or_else(|_| {
-            latest_github_release(
-                GITHUB_REPO,
-                GithubReleaseOptions {
-                    require_assets: true,
-                    pre_release: true,
-                },
-            )
-        });
+        );
 
         let release = match release {
             Ok(release) => release,
             Err(fetch_err) => {
-                if let Some(existing) = find_existing_local_jar(Path::new(".")) {
+                if let Some(existing) = find_existing_local_jar(work_dir) {
                     set_language_server_installation_status(
                         language_server_id,
                         &LanguageServerInstallationStatus::None,
@@ -115,7 +117,11 @@ impl GrailsExtension {
                 ));
             }
 
-            prune_old_versions(Path::new("."), &version_dir);
+            prune_old_versions(work_dir, &version_dir);
+        }
+
+        if let Some(now) = current_unix_seconds() {
+            let _ = write_update_check(work_dir, &release.version, now);
         }
 
         set_language_server_installation_status(
@@ -339,6 +345,45 @@ impl Extension for GrailsExtension {
     }
 }
 
+fn current_unix_seconds() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn fresh_cached_jar(root: &Path, now_unix_seconds: u64) -> Option<String> {
+    let bytes = fs::read(root.join(UPDATE_CHECK_MARKER)).ok()?;
+    let record: Value = serde_json::from_slice(&bytes).ok()?;
+    let version = record.get("version")?.as_str()?;
+    let checked_at = record.get("checked_at_unix_seconds")?.as_u64()?;
+
+    if version.is_empty() {
+        return None;
+    }
+
+    let age = now_unix_seconds.checked_sub(checked_at)?;
+    if age >= UPDATE_CHECK_TTL_SECONDS {
+        return None;
+    }
+
+    let rel_jar_path = format!("{VERSION_DIR_PREFIX}{version}/{JAR_ASSET_NAME}");
+    if root.join(&rel_jar_path).is_file() {
+        Some(rel_jar_path)
+    } else {
+        None
+    }
+}
+
+fn write_update_check(root: &Path, version: &str, now_unix_seconds: u64) -> std::io::Result<()> {
+    let payload = json!({
+        "version": version,
+        "checked_at_unix_seconds": now_unix_seconds,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    fs::write(root.join(UPDATE_CHECK_MARKER), bytes)
+}
+
 fn merge_initialization_options(user_options: Option<Value>) -> Value {
     match user_options {
         Some(Value::Object(mut obj)) => {
@@ -491,6 +536,46 @@ register_extension!(GrailsExtension);
 mod tests {
     use super::*;
 
+    fn temp_test_dir(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "zed-grails-test-{name}-{}",
+            current_unix_seconds().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn fresh_cached_jar_returns_path_within_ttl() {
+        let dir = temp_test_dir("fresh");
+        let jar_dir = dir.join("grails-language-server-v0.1.3-m6");
+        fs::create_dir_all(&jar_dir).unwrap();
+        fs::write(jar_dir.join(JAR_ASSET_NAME), b"jar").unwrap();
+        write_update_check(&dir, "v0.1.3-m6", 1_000).unwrap();
+
+        assert_eq!(
+            fresh_cached_jar(&dir, 1_000 + UPDATE_CHECK_TTL_SECONDS - 1),
+            Some("grails-language-server-v0.1.3-m6/grails-language-server-all.jar".to_string())
+        );
+        assert_eq!(
+            fresh_cached_jar(&dir, 1_000 + UPDATE_CHECK_TTL_SECONDS),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_cached_jar_returns_none_when_jar_missing() {
+        let dir = temp_test_dir("missing-jar");
+        write_update_check(&dir, "v0.1.3-m6", 1_000).unwrap();
+
+        assert_eq!(fresh_cached_jar(&dir, 1_010), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn initialization_options_defaults_to_trusted() {
         assert_eq!(merge_initialization_options(None), json!({ "trusted": true }));
@@ -564,10 +649,7 @@ mod tests {
             expand_tilde("~/.sdkman/candidates/java/21-tem", &env, Os::Linux),
             "/home/sheldon/.sdkman/candidates/java/21-tem"
         );
-        assert_eq!(
-            expand_tilde("/opt/java", &env, Os::Linux),
-            "/opt/java"
-        );
+        assert_eq!(expand_tilde("/opt/java", &env, Os::Linux), "/opt/java");
     }
 
     #[test]
