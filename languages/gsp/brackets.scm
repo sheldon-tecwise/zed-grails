@@ -1,0 +1,7 @@
+("<" @open "/>" @close)
+("</" @open ">" @close)
+("<" @open ">" @close)
+(("\"" @open "\"" @close) (#set! rainbow.exclude))
+(("'" @open "'" @close) (#set! rainbow.exclude))
+((element (start_tag) @open (end_tag) @close) (#set! newline.only))
+((jsp_element (jsp_start_tag) @open (jsp_end_tag) @close) (#set! newline.only))
